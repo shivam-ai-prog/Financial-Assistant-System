@@ -2,18 +2,17 @@
 vectorstore.py - where the chunk VECTORS live.
 
 SQLite (data/filings_index.db) stays the source of truth for filings, sections, chunk text AND a copy of every
-vector.  A vector database is an INDEX on top of it that is fast to search with metadata filters (company, form,
-section, fiscal year).  Because SQLite keeps the vectors, the index can always be rebuilt without re-embedding.
+vector.  ChromaDB is the vector database on top of it: it searches with metadata filters (company, form, section,
+fiscal year, filing).  Because SQLite keeps the vectors, the Chroma index can always be rebuilt without re-embedding.
 
-Backends (choose with VECTOR_BACKEND in .env)
-  sqlite   default. Vectors are read from SQLite and searched in memory with numpy. No extra service. Fine up to a few
-           hundred thousand chunks.
-  qdrant   a real vector database.
-             QDRANT_URL + QDRANT_API_KEY   Qdrant Cloud (free tier) or a Qdrant server (docker run -p 6333:6333 qdrant/qdrant)
-             QDRANT_PATH=./data/qdrant     embedded, single process only (app.py and admin.py cannot both open it)
-             QDRANT_PATH=:memory:          tests
+Chroma is always used.  Settings (all optional, in .env):
+  CHROMA_PATH=./data/chroma     folder of the embedded database (default: <DATA_DIR>/chroma)
+  CHROMA_PATH=:memory:          tests
+  CHROMA_HOST / CHROMA_PORT     use a running Chroma server instead of the embedded one (needed if app.py and
+                                admin.py must be open at the same time)
+  CHROMA_COLLECTION             collection name (default filings_chunks)
 
-Resilience: if the vector database is unreachable, searches fall back to the SQLite backend automatically, and
+Resilience: if Chroma fails, searches use the vectors stored in SQLite (numpy, in memory) for 60 seconds and
 `sync()` repairs the index afterwards.  A failed index write never loses data - the filing is already in SQLite.
 """
 from __future__ import annotations
@@ -22,15 +21,15 @@ import logging
 import os
 import threading
 import time
-import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
 log = logging.getLogger("financial_assistant")
 
-COLLECTION = os.getenv("QDRANT_COLLECTION", "filings_chunks")
-BATCH = 128
+COLLECTION = os.getenv("CHROMA_COLLECTION", "filings_chunks")
+BATCH = 500
 
 
 @dataclass
@@ -72,7 +71,7 @@ def _rows_for_filing(accession_no: str) -> list[VecRow]:
     return out
 
 
-# ═════════════════════════════════════════ backend 1: SQLite + numpy ═════════════════════════════════════════
+# ═════════════════════════ fallback: vectors read from SQLite and searched in memory (numpy) ═════════════════════════
 class SqliteBackend:
     name = "sqlite"
 
@@ -80,19 +79,9 @@ class SqliteBackend:
         self._cache: dict = {}
         self._lock = threading.Lock()
 
-    # the vectors already live in the chunks table, so there is nothing to write
-    def upsert(self, rows: list[VecRow]) -> None:
-        return None
-
-    def delete_filing(self, accession_no: str) -> None:
-        return None
-
     def count(self, accession_no: str | None = None) -> int:
         counts = _sqlite_counts()
         return counts.get(accession_no, 0) if accession_no else sum(counts.values())
-
-    def accessions(self) -> dict[str, int]:
-        return {a: n for a, n in _sqlite_counts().items() if n}
 
     @staticmethod
     def _signature() -> tuple:
@@ -148,138 +137,144 @@ class SqliteBackend:
         order = idx[np.argsort(-sims[idx])[:limit]]
         return [(e["uids"][i], float(sims[i])) for i in order]
 
-    def status(self) -> dict:
-        return {"backend": "sqlite", "ok": True, "detail": "vectors read from SQLite and searched in memory"}
 
+# ═════════════════════════════════════════ ChromaDB ═════════════════════════════════════════
+class ChromaBackend:
+    name = "chroma"
 
-# ═════════════════════════════════════════ backend 2: Qdrant ═════════════════════════════════════════
-class QdrantBackend:
-    name = "qdrant"
+    def __init__(self, path: str | None = None, host: str | None = None, port: int | None = None):
+        import chromadb
 
-    def __init__(self, url: str | None = None, api_key: str | None = None, path: str | None = None):
-        from qdrant_client import QdrantClient
-
-        if url:
-            self.client = QdrantClient(url=url, api_key=api_key, timeout=30)
-            self.where = url
+        if host:
+            self.client = chromadb.HttpClient(host=host, port=port or 8000)
+            self.where = f"{host}:{port or 8000}"
         elif path == ":memory:":
-            self.client = QdrantClient(":memory:")
+            self.client = chromadb.EphemeralClient()
             self.where = "memory"
-        elif path:
-            os.makedirs(path, exist_ok=True)
-            self.client = QdrantClient(path=path)
-            self.where = path
         else:
-            raise ValueError("Qdrant needs QDRANT_URL (server / cloud) or QDRANT_PATH (embedded)")
-        self.client.get_collections()  # fail fast if the server is unreachable
+            if not path:
+                import model
+
+                path = str(Path(model.DATA_DIR) / "chroma")
+            os.makedirs(path, exist_ok=True)
+            self.client = chromadb.PersistentClient(path=path)
+            self.where = path
+        self.client.heartbeat()  # fail fast if the server is unreachable
+        self._col = None
         self._dim: int | None = None
         self._lock = threading.Lock()
 
     # ---- helpers ----
-    @staticmethod
-    def _pid(uid: str) -> str:
-        return str(uuid.uuid5(uuid.NAMESPACE_URL, uid))
-
-    def _exists(self) -> bool:
-        return any(c.name == COLLECTION for c in self.client.get_collections().collections)
-
-    def _ensure(self, dim: int) -> None:
-        from qdrant_client import models
-
+    def _collection(self, dim: int | None = None):
+        """The collection. With `dim`, create it (or recreate it if EMBED_MODEL changed the vector size)."""
         with self._lock:
-            if self._dim == dim:
-                return
-            if self._exists():
-                size = self.client.get_collection(COLLECTION).config.params.vectors.size
-                if size != dim:  # EMBED_MODEL changed: the index is derived data, so rebuild it
-                    log.warning("Qdrant collection has dimension %s but vectors are %s - recreating it", size, dim)
-                    self.client.delete_collection(COLLECTION)
-            if not self._exists():
-                self.client.create_collection(
-                    COLLECTION, vectors_config=models.VectorParams(size=dim, distance=models.Distance.COSINE))
-                for field, schema in (("ticker", "keyword"), ("form_type", "keyword"), ("section", "keyword"),
-                                      ("accession_no", "keyword"), ("fiscal_year", "integer")):
-                    try:  # not supported by the embedded mode (harmless)
-                        self.client.create_payload_index(COLLECTION, field_name=field, field_schema=schema)
-                    except Exception:
-                        pass
-            self._dim = dim
+            if self._col is not None and (dim is None or self._dim == dim):
+                return self._col
+            existing = None
+            try:
+                existing = self.client.get_collection(COLLECTION)
+            except Exception:
+                existing = None
+            if existing is not None:
+                have = (existing.metadata or {}).get("dim")
+                if dim is not None and have is not None and int(have) != int(dim):
+                    log.warning("Chroma collection has dimension %s but vectors are %s - recreating it", have, dim)
+                    self.client.delete_collection(COLLECTION)  # derived data: rebuilt from SQLite
+                    existing = None
+            if existing is None:
+                if dim is None:
+                    return None
+                existing = self.client.create_collection(
+                    COLLECTION, metadata={"hnsw:space": "cosine", "dim": int(dim)})
+            self._col, self._dim = existing, (dim or (existing.metadata or {}).get("dim"))
+            return self._col
 
     @staticmethod
-    def _filter(ticker=None, form_types=None, fiscal_year=None, sections=None, accession_nos=None, accession_no=None):
-        from qdrant_client import models as m
-
-        must = []
+    def _where(ticker=None, form_types=None, fiscal_year=None, sections=None, accession_nos=None, accession_no=None):
+        conds = []
         if ticker:
-            must.append(m.FieldCondition(key="ticker", match=m.MatchValue(value=ticker)))
+            conds.append({"ticker": ticker})
         if form_types:
-            must.append(m.FieldCondition(key="form_type", match=m.MatchAny(any=list(form_types))))
+            conds.append({"form_type": {"$in": list(form_types)}})
         if fiscal_year:
-            must.append(m.FieldCondition(key="fiscal_year", match=m.MatchValue(value=int(fiscal_year))))
+            conds.append({"fiscal_year": int(fiscal_year)})
         if sections:
-            must.append(m.FieldCondition(key="section", match=m.MatchAny(any=list(sections))))
+            conds.append({"section": {"$in": list(sections)}})
         if accession_nos:
-            must.append(m.FieldCondition(key="accession_no", match=m.MatchAny(any=list(accession_nos))))
+            conds.append({"accession_no": {"$in": list(accession_nos)}})
         if accession_no:
-            must.append(m.FieldCondition(key="accession_no", match=m.MatchValue(value=accession_no)))
-        return m.Filter(must=must) if must else None
+            conds.append({"accession_no": accession_no})
+        if not conds:
+            return None
+        return conds[0] if len(conds) == 1 else {"$and": conds}
+
+    @staticmethod
+    def _meta(payload: dict) -> dict:
+        # Chroma metadata may not hold None
+        return {k: v for k, v in payload.items() if v is not None}
 
     # ---- API ----
     def upsert(self, rows: list[VecRow]) -> None:
-        from qdrant_client import models
-
         if not rows:
             return
-        self._ensure(len(rows[0].vector))
+        col = self._collection(len(rows[0].vector))
         for i in range(0, len(rows), BATCH):
-            self.client.upsert(COLLECTION, wait=True, points=[
-                models.PointStruct(id=self._pid(r.uid), vector=np.asarray(r.vector, dtype=np.float32).tolist(),
-                                   payload=r.payload) for r in rows[i:i + BATCH]])
+            part = rows[i:i + BATCH]
+            col.upsert(ids=[r.uid for r in part],
+                       embeddings=[np.asarray(r.vector, dtype=np.float32).tolist() for r in part],
+                       metadatas=[self._meta(r.payload) for r in part])
 
     def delete_filing(self, accession_no: str) -> None:
-        from qdrant_client import models
-
-        if not self._exists():
-            return
-        self.client.delete(COLLECTION, wait=True,
-                           points_selector=models.FilterSelector(filter=self._filter(accession_no=accession_no)))
+        col = self._collection()
+        if col is not None:
+            col.delete(where=self._where(accession_no=accession_no))
 
     def count(self, accession_no: str | None = None) -> int:
-        if not self._exists():
+        col = self._collection()
+        if col is None:
             return 0
-        return int(self.client.count(COLLECTION, exact=True,
-                                     count_filter=self._filter(accession_no=accession_no)).count)
+        if not accession_no:
+            return int(col.count())
+        return len(col.get(where=self._where(accession_no=accession_no), include=[])["ids"])
 
     def accessions(self) -> dict[str, int]:
         out: dict[str, int] = {}
-        if not self._exists():
+        col = self._collection()
+        if col is None:
             return out
-        offset = None
+        offset = 0
         while True:
-            pts, offset = self.client.scroll(COLLECTION, limit=1000, offset=offset, with_vectors=False,
-                                             with_payload=["accession_no"])
-            for p in pts:
-                a = (p.payload or {}).get("accession_no")
+            got = col.get(limit=5000, offset=offset, include=["metadatas"])
+            metas = got.get("metadatas") or []
+            for m in metas:
+                a = (m or {}).get("accession_no")
                 if a:
                     out[a] = out.get(a, 0) + 1
-            if offset is None:
+            if len(metas) < 5000:
                 return out
+            offset += 5000
 
     def search(self, qvec, *, ticker=None, form_types=None, fiscal_year=None, sections=None,
                accession_nos=None, limit=40) -> list[tuple[str, float]]:
-        if not self._exists():
+        col = self._collection()
+        if col is None:
             return []
-        res = self.client.query_points(
-            COLLECTION, query=np.asarray(qvec, dtype=np.float32).tolist(), limit=limit, with_payload=["uid"],
-            query_filter=self._filter(ticker, form_types, fiscal_year, sections, accession_nos))
-        return [((p.payload or {}).get("uid"), float(p.score)) for p in res.points if (p.payload or {}).get("uid")]
+        total = int(col.count())
+        if not total:
+            return []
+        res = col.query(query_embeddings=[np.asarray(qvec, dtype=np.float32).tolist()],
+                        n_results=min(limit, total), include=["distances"],
+                        where=self._where(ticker, form_types, fiscal_year, sections, accession_nos))
+        ids = (res.get("ids") or [[]])[0]
+        dist = (res.get("distances") or [[]])[0]
+        return [(u, 1.0 - float(d)) for u, d in zip(ids, dist)]  # cosine distance -> similarity
 
     def status(self) -> dict:
         try:
-            return {"backend": "qdrant", "ok": True, "detail": f"{self.where} - collection '{COLLECTION}', "
-                                                              f"{self.count()} points"}
+            return {"backend": "chroma", "ok": True,
+                    "detail": f"{self.where} - collection '{COLLECTION}', {self.count()} vectors"}
         except Exception as e:
-            return {"backend": "qdrant", "ok": False, "detail": f"{self.where}: {e}"}
+            return {"backend": "chroma", "ok": False, "detail": f"{self.where}: {e}"}
 
 
 # ═════════════════════════════════════════ selection, fallback, sync ═════════════════════════════════════════
@@ -292,15 +287,10 @@ _synced_sig = None
 
 
 def _build_backend():
-    kind = (os.getenv("VECTOR_BACKEND") or "sqlite").strip().lower()
-    if kind in ("", "sqlite", "numpy", "none"):
-        return _fallback
-    if kind == "qdrant":
-        url = (os.getenv("QDRANT_URL") or "").strip() or None
-        key = (os.getenv("QDRANT_API_KEY") or "").strip() or None
-        path = (os.getenv("QDRANT_PATH") or "").strip() or None
-        return QdrantBackend(url=url, api_key=key, path=path)
-    raise ValueError(f"Unknown VECTOR_BACKEND '{kind}' (use sqlite or qdrant)")
+    host = (os.getenv("CHROMA_HOST") or "").strip() or None
+    port = int(os.getenv("CHROMA_PORT") or 8000)
+    path = (os.getenv("CHROMA_PATH") or "").strip() or None
+    return ChromaBackend(path=path, host=host, port=port)
 
 
 def get_backend():
@@ -309,10 +299,10 @@ def get_backend():
         if _backend is None:
             try:
                 _backend = _build_backend()
-                log.info("Vector backend: %s", _backend.name)
-            except Exception as e:  # never stop the app because the vector DB is down
+                log.info("Vector backend: chroma (%s)", _backend.where)
+            except Exception as e:  # never stop the app because the vector DB is unavailable
                 _last_error = f"{type(e).__name__}: {e}"
-                log.warning("Vector backend unavailable (%s) - using SQLite vectors", _last_error)
+                log.warning("ChromaDB unavailable (%s) - using SQLite vectors", _last_error)
                 _backend = _fallback
         return _backend
 
@@ -321,6 +311,12 @@ def reset_backend() -> None:
     """Forget the chosen backend (used by tests and after changing settings)."""
     global _backend, _down_until, _synced_sig, _last_error
     with _lock:
+        if _backend is not None and _backend is not _fallback:
+            try:  # an in-memory Chroma is shared inside the process: start clean
+                if getattr(_backend, "where", "") == "memory":
+                    _backend.client.delete_collection(COLLECTION)
+            except Exception:
+                pass
         _backend, _down_until, _synced_sig, _last_error = None, 0.0, None, ""
         _fallback._cache.clear()
 
@@ -333,7 +329,7 @@ def _mark_down(err: Exception) -> None:
 
 
 def search(qvec, **filters) -> list[tuple[str, float]]:
-    """Dense search with metadata filters. Falls back to SQLite vectors if the vector DB fails."""
+    """Dense search with metadata filters. Falls back to the SQLite vectors if Chroma fails."""
     be = get_backend()
     if be is not _fallback and time.time() >= _down_until:
         try:
@@ -345,7 +341,7 @@ def search(qvec, **filters) -> list[tuple[str, float]]:
 
 
 def index_filing(accession_no: str) -> int:
-    """(Re)write one filing's vectors into the index. Safe to call any time; best effort."""
+    """(Re)write one filing's vectors into Chroma. Safe to call any time; best effort."""
     be = get_backend()
     if be is _fallback:
         return 0
@@ -370,12 +366,18 @@ def delete_filing(accession_no: str) -> None:
 
 
 def sync(force: bool = False) -> dict:
-    """Make the index match SQLite: add missing filings, fix wrong counts, remove deleted filings."""
-    global _synced_sig
+    """Make Chroma match SQLite: add missing filings, fix wrong counts, remove deleted filings."""
+    global _synced_sig, _down_until
     be = get_backend()
     report = {"backend": be.name, "indexed": [], "removed": [], "ok": True}
-    if be is _fallback:
-        return report
+    if be is _fallback:  # try to reconnect (the app may have started while Chroma was unavailable)
+        reset_backend()
+        be = get_backend()
+        report["backend"] = be.name
+        if be is _fallback:
+            report["ok"] = False
+            report["error"] = _last_error or "ChromaDB unavailable"
+            return report
     try:
         want = _sqlite_counts()
         have = be.accessions()
@@ -387,6 +389,7 @@ def sync(force: bool = False) -> dict:
                 be.delete_filing(acc)
                 report["removed"].append(acc)
         _synced_sig = _SIG()
+        _down_until = 0.0
     except Exception as e:
         _mark_down(e)
         report["ok"] = False
@@ -414,25 +417,23 @@ def ensure_synced() -> None:
 
 def status() -> dict:
     be = get_backend()
-    st = be.status()
+    st = be.status() if be is not _fallback else {
+        "backend": "sqlite-fallback", "ok": False,
+        "detail": "ChromaDB unavailable - searching the vectors stored in SQLite"}
     st["sqlite_chunks"] = SqliteBackend().count()
-    if be is _fallback:
-        st["wanted"] = (os.getenv("VECTOR_BACKEND") or "sqlite").lower()
-    st["fallback_active"] = time.time() < _down_until
+    st["fallback_active"] = be is _fallback or time.time() < _down_until
     if _last_error:
         st["last_error"] = _last_error
     return st
 
 
 def per_filing_report() -> list[dict]:
-    """SQLite chunk count vs index count for every filing (admin view)."""
+    """SQLite chunk count vs Chroma count for every filing (admin view)."""
     want = _sqlite_counts()
     try:
-        have = get_backend().accessions()
+        have = get_backend().accessions() if get_backend() is not _fallback else {}
     except Exception as e:
         _mark_down(e)
         have = {}
-    be_is_sqlite = get_backend() is _fallback
-    return [{"accession_no": a, "sqlite_chunks": n,
-             "indexed_chunks": n if be_is_sqlite else have.get(a, 0),
-             "in_sync": be_is_sqlite or have.get(a, 0) == n} for a, n in sorted(want.items())]
+    return [{"accession_no": a, "sqlite_chunks": n, "indexed_chunks": have.get(a, 0),
+             "in_sync": have.get(a, 0) == n} for a, n in sorted(want.items())]

@@ -24,7 +24,7 @@ from typing import Annotated, TypedDict
 
 import os
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -38,15 +38,19 @@ from . import llm as llmmod
 from . import tools as T
 
 ROUTES = ("qa", "analyst", "chart", "report", "clarify")
-MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "10"))
+MAX_STEPS = int(os.getenv("AGENT_MAX_STEPS", "12"))
 RETRY = RetryPolicy(max_attempts=2)
 
 TEAM_PROMPT = {
     "qa": ("You answer questions about SEC filings (10-K, 10-Q, 8-K) stored in a database. Use search_filing with the "
            "right intent, fetch filings with ensure_filings only if nothing is stored."),
-    "analyst": ("You are a financial analyst. For performance or benchmarking call performance_review; to explain why "
+    "analyst": ("You are a financial analyst. For performance or benchmarking call performance_review; for why ONE metric "
+                "changed (operating income, revenue, a margin) or what changed versus the previous quarter call "
+                "explain_metric_change first and build the answer on its result; to explain why "
                 "numbers moved call explain_drivers; for what is new, removed or reworded versus the previous filing call "
-                "what_changed; use search_filing for qualitative context."),
+                "what_changed; use search_filing for qualitative context. For a multi-part request, cover EVERY numbered point: "
+                "make a separate search_filing call for each topic that needs text (for example liquidity and cash flow, "
+                "risk factors, forward-looking statements), using a different query each time."),
 }
 COMMON = ("\nRules: facts and numbers come ONLY from tool results; never use outside knowledge for figures; never "
           "calculate in your head - use the calculator for every difference, percentage or ratio. Cite the filing (form "
@@ -86,24 +90,32 @@ def _rid(config) -> str:
 # ── planner: the planner MODEL alone decides the route (no keyword rules) ────────────────────────────────────────
 _PLANNER_PROMPT = (
     "You are the planner of an SEC-filings assistant. Choose ONE specialist for the user's request and list the companies "
-    "(ticker symbols) it is about. Reply with JSON only, no other text: "
-    '{"route": "qa|analyst|chart|report|clarify", "tickers": ["NVDA"]}.\n'
+    "it is about. Reply with JSON only, no other text: "
+    '{"route": "qa|analyst|chart|report|clarify", "companies": ["NVIDIA", "Advanced Micro Devices"]}.\n'
+    "List a company only when the user actually means that company (its name or ticker as people write it). Ordinary words "
+    "such as 'comprehensive' or 'balance sheet' are never companies. If the user asks about a company's peers or "
+    "competitors, name the best-known ones yourself. Take companies from the chat history for follow-ups.\n"
     "Routes:\n"
     "- qa: questions about what filings say: risks, business, strategy, legal, competition, cybersecurity, a specific fact.\n"
-    "- analyst: financial performance, key metrics, benchmarking or comparing companies, why numbers changed, "
-    "what changed versus the previous filing.\n"
+    "- analyst: any request to analyse, review, explain or compare a company's results - including 'comprehensive' or "
+    "'in-depth' analysis, a quarterly analysis, why numbers changed, what changed versus the previous filing, "
+    "or a list of numbered points to cover. The answer is written in the chat.\n"
     "- chart: the user wants a chart, plot or graph.\n"
-    "- report: the user wants a full financial report (a written, downloadable report).\n"
+    "- report: ONLY when the user explicitly asks for a report, document or file ('generate a financial report on X and Y', "
+    "'downloadable report'). An analysis request is NOT a report request.\n"
     "- clarify: no company can be identified from the request or the chat history.\n"
     "Use the chat history to resolve follow-ups such as 'and their margins?'.\n"
     "History:\n")
 
 
 def _plan(q: str, company: str, session_id: str) -> tuple[str, list]:
-    """Asks the planner model; one re-ask if its reply is not valid JSON with a valid route. Errors propagate."""
+    """Asks the planner model; re-asks if its reply is empty or not valid JSON with a valid route. Errors propagate.
+    A reasoning model spends part of the token limit on hidden thinking, so a short limit can leave an EMPTY reply: the first
+    attempt uses PLANNER_MAX_TOKENS (default 1200) and an empty or invalid reply is retried with a larger limit."""
     last = ""
-    for _ in range(2):
-        resp = llmmod.get_chat("planner", max_tokens=300).invoke([
+    budgets = [int(os.getenv("PLANNER_MAX_TOKENS", "1200")), int(os.getenv("PLANNER_MAX_TOKENS_RETRY", "4000")), 4000]
+    for budget in budgets:
+        resp = llmmod.get_chat("planner", max_tokens=budget).invoke([
             SystemMessage(content=_PLANNER_PROMPT + (_hist(session_id) or "(none)")),
             HumanMessage(content=q + (f"\n(user picked company: {company})" if company else ""))])
         last = _text(resp)
@@ -113,8 +125,9 @@ def _plan(q: str, company: str, session_id: str) -> tuple[str, list]:
         except ValueError:
             data = {}
         if data.get("route") in ROUTES:
-            tick = [str(t).upper().strip() for t in (data.get("tickers") or []) if str(t).strip()]
+            tick = [str(t).strip() for t in (data.get("companies") or data.get("tickers") or []) if str(t).strip()]
             return data["route"], tick
+        model.log.warning("planner reply not usable (%r) - asking again with a larger token limit", last[:80])
     raise RuntimeError(f"The planner model did not return a valid route (reply: {last[:120]!r})")
 
 
@@ -122,9 +135,8 @@ def planner(state: State, config) -> dict:
     run = T.get_run(_rid(config))
     q, company = state["query"], state.get("company") or ""
     route, said = _plan(q, company, run.session_id)
-    # company names are also looked up by code (name/ticker lookup, not routing); the model's tickers are checked too
-    found = list(model.detect_tickers(q, company or None) or [])
-    found = [t for t in dict.fromkeys(found + said) if T._covered(t)]
+    # the model names the companies; the SEC directory finds them; the model picks when a name is ambiguous
+    found = T.resolve_companies(q, ([company] if company else []) + said)
     if route in ("chart", "report", "analyst") and not found:
         route = "clarify"
     run.tickers = found
@@ -160,11 +172,29 @@ def _react(team: str):
     tool_node = ToolNode(tool_list, handle_tool_errors=True)
 
     def agent_node(state: State, config) -> dict:
-        chat = llmmod.get_chat("agent").bind_tools(tool_list)
         hist = _hist(T.get_run(_rid(config)).session_id)
         sys_txt = TEAM_PROMPT[team] + COMMON + f"\nCompanies identified: {', '.join(state.get('tickers') or []) or 'none'}"
         if hist:
             sys_txt += f"\nEarlier in this chat:\n{hist}"
+        calls = [(c.get("name"), str(c.get("args")))
+                 for m in state["messages"] for c in (getattr(m, "tool_calls", None) or [])]
+        looping = len(calls) != len(set(calls))              # the same tool with the same arguments asked twice
+        if len(calls) >= MAX_STEPS or looping:
+            # Final answer: no tools are bound AND the history is flattened to plain text. (Groq rejects a request whose
+            # history contains tool calls when no tools are bound, and the model tries to call one anyway.)
+            found = "\n\n".join(str(m.content)[:3000] for m in state["messages"]
+                                 if m.__class__.__name__ == "ToolMessage")[:9000]
+            sys_txt += ("\nYou have enough information. You cannot call tools any more. Write the final answer now using "
+                        "ONLY the tool results below. Do not compute anything new: give only figures that appear in the "
+                        "results, and say plainly what is missing.")
+            msgs = [SystemMessage(content=sys_txt),
+                    HumanMessage(content=f"QUESTION:\n{state['query']}\n\nTOOL RESULTS:\n{found or '(none)'}")]
+            try:
+                return {"messages": [llmmod.get_chat("agent").invoke(msgs)]}
+            except Exception as e:
+                model.log.warning("final-answer call failed (%s) - using the collected tool results", e)
+                return {"messages": [AIMessage(content="Research notes from the tool results:\n" + (found or "(none)"))]}
+        chat = llmmod.get_chat("agent").bind_tools(tool_list)
         msgs = _fit([SystemMessage(content=sys_txt)] + list(state["messages"]))
         return {"messages": [chat.invoke(msgs)]}
 
@@ -194,10 +224,18 @@ def _specialist(team: str):
         if state.get("issues"):
             msgs.append(HumanMessage(content="Your previous answer had figures that do not appear in any tool result:\n- "
                                      + "\n- ".join(state["issues"]) + "\nFix them using tools (calculator for any calculation) or remove them."))
-        out = sub.invoke({"messages": msgs, "query": state["query"], "tickers": state.get("tickers", []),
-                          "company": state.get("company", "")},
-                         {**config, "recursion_limit": MAX_STEPS * 2 + 2})
-        return {"answer": out.get("answer", "")}
+        try:
+            out = sub.invoke({"messages": msgs, "query": state["query"], "tickers": state.get("tickers", []),
+                              "company": state.get("company", "")},
+                             {**config, "recursion_limit": MAX_STEPS * 3 + 4})
+            return {"answer": out.get("answer", "")}
+        except Exception as e:                                # safety net: a runaway agent must not fail the request
+            if e.__class__.__name__ != "GraphRecursionError":
+                raise
+            run = T.get_run(_rid(config))
+            model.log.warning("%s agent hit its step limit - answering from the evidence collected so far", team)
+            run.trace.append(f"{team}->step-limit")
+            return {"answer": "Research notes (the agent stopped at its step limit):\n" + "\n\n".join(run.evidence)[:8000]}
     return node
 
 
@@ -224,13 +262,18 @@ WRITER_PROMPT = (
     "filings and the metrics engine). Do not add any number, date or fact that is not in the evidence; do not calculate "
     "in your head - if a figure is not in the evidence, say it is not available. Give clear, insightful, concise prose: "
     "lead with the answer, explain what it means, cite the filing (form and period) for each fact. Not personalised "
-    "financial advice.")
+    "financial advice. If the question has numbered parts, answer every part in order, with a heading for each; when a "
+    "part has no support in the evidence, say so in one line rather than skipping it.")
 
 
 def writer_node(state: State, config) -> dict:
     run = T.get_run(_rid(config))
     draft = state.get("answer", "")
-    evidence = "\n\n".join(run.evidence)[:14000]
+    checked = getattr(run, "metric_md", None)                 # explain_metric_change already wrote a fully verified answer:
+    if checked and set(run.counts) <= {"explain_metric_change", "identify_companies", "ensure_filings"}:
+        run.trace.append("writer->checked-answer")           # showing it unchanged, so nothing unverified can be added
+        return {"answer": checked}
+    evidence = "\n\n".join(run.evidence)[:int(os.getenv("EVIDENCE_CHARS", "30000"))]
     if (os.getenv("WRITER", "on") or "on").lower() == "off" or not evidence.strip():
         return {"answer": draft}  # nothing gathered (e.g. a clarifying question) or writer switched off
     note = ""
@@ -238,7 +281,7 @@ def writer_node(state: State, config) -> dict:
         note = ("\nYour previous answer contained figures that are not in the evidence. Remove or correct them:\n- "
                 + "\n- ".join(state["issues"]))
     try:
-        resp = llmmod.get_chat("writer").invoke([
+        resp = llmmod.get_chat("writer", max_tokens=int(os.getenv("WRITER_MAX_TOKENS", "6000"))).invoke([
             SystemMessage(content=WRITER_PROMPT),
             HumanMessage(content=f"QUESTION:\n{state['query']}\n\nEVIDENCE:\n{evidence}\n\n"
                                  f"RESEARCH NOTES (may help structure the answer; same rules apply):\n{draft}{note}")])

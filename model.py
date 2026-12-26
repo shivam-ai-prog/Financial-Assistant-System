@@ -49,6 +49,9 @@ PDF_DIR = Path(_env("PDF_DIR", str(DATA_DIR / "pdfs"))).resolve()
 EMBED_MODEL = _env("EMBED_MODEL", "BAAI/bge-base-en-v1.5")
 RERANK_MODEL = _env("RERANK_MODEL", "cross-encoder/ms-marco-MiniLM-L-6-v2")
 USE_RERANKER = (_env("USE_RERANKER", "true") or "true").lower() == "true"
+RERANK_MAX_LEN = int(_env("RERANK_MAX_LEN", "320"))          # tokens per passage scored by the cross-encoder (speed)
+RERANK_POOL = int(_env("RERANK_POOL", "24"))                 # passages re-scored for a numbers question
+RERANK_POOL_QUAL = int(_env("RERANK_POOL_QUAL", "60"))       # passages re-scored for a qualitative (whole-section) question
 
 LLM_MODEL = _env("LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free")
 LLM_BASE_URL = _env("LLM_BASE_URL", "https://openrouter.ai/api/v1")
@@ -306,7 +309,7 @@ def get_cross_encoder():
     try:
         from sentence_transformers import CrossEncoder
 
-        return CrossEncoder(RERANK_MODEL)
+        return CrossEncoder(RERANK_MODEL, max_length=RERANK_MAX_LEN)
     except Exception as e:  # reranking is an improvement, never a requirement
         log.warning("Cross-encoder unavailable (%s) - continuing without reranking", e)
         return None
@@ -422,16 +425,87 @@ def extract_items_from_10k(text: str) -> dict[str, str]:
     return items
 
 
+def _too_little_kept(items: dict[str, str], clean: str) -> bool:
+    """True when the Item split kept only a sliver of a long filing (e.g. just the table-of-contents lines of JPMorgan's
+    10-Q, whose financial statements sit outside any 'Item N.' heading): the statements would be lost at ingestion."""
+    return len(clean) > 100_000 and sum(len(v) for v in items.values()) < 0.35 * len(clean)
+
+
+_MDA_START = re.compile(r"management[^a-z\s]{0,4}s\s+discussion\s+and\s+analysis", re.I)   # the apostrophe may be garbled
+
+
+def _anchor_spans(clean: str, anchors: list[tuple[str, str]], min_len: int) -> dict[str, tuple[int, int]]:
+    """Like _split_by_anchors, but returns {name: (start, end)} so the caller can see which text no section covers.
+    For every name the LONGEST block wins (table-of-contents hits are tiny)."""
+    hits: list[tuple[int, str]] = []
+    for name, pat in anchors:
+        rx = re.compile(r"^[ \t#*|>]*(?:part\s+[iv]+[\s,.:\-–—|*]*)?" + pat, re.I | re.M)
+        for m in rx.finditer(clean):
+            line_end = clean.find("\n", m.start())
+            line = clean[m.start(): len(clean) if line_end < 0 else line_end]
+            if name != "_END" and re.search(r"\s\d{1,3}\s*$", line):
+                continue   # a table-of-contents entry ("... Controls and Procedures   202"), not a heading
+            hits.append((m.start(), name))
+    hits.sort()
+    best: dict[str, tuple[int, int]] = {}
+    for i, (start, name) in enumerate(hits):
+        if name == "_END":
+            continue
+        end = hits[i + 1][0] if i + 1 < len(hits) else len(clean)
+        if end - start > best.get(name, (0, 0))[1] - best.get(name, (0, 0))[0]:
+            best[name] = (start, end)
+    return {k: v for k, v in best.items() if v[1] - v[0] >= min_len}
+
+
+def _split_covering(clean: str, anchors: list[tuple[str, str]], min_len: int = 5_000) -> dict[str, str]:
+    """Split a filing whose headings are only partly 'Item N.' (JPMorgan: the MD&A and the financial statements have no
+    Item heading) WITHOUT losing text: named sections for the headings that are really there, the MD&A found by its
+    opening sentence, and everything else kept together as 'Other_Body'. Tiny blocks (table-of-contents stubs) are not
+    sections. Section names are the usual ones, so retrieval and the metrics reader keep working."""
+    spans = _anchor_spans(clean, anchors, min_len)
+    gaps: list[tuple[int, int]] = []
+    pos = 0
+    for _, (s, e) in sorted(spans.items(), key=lambda kv: kv[1][0]):
+        if s > pos:
+            gaps.append((pos, s))
+        pos = max(pos, e)
+    if pos < len(clean):
+        gaps.append((pos, len(clean)))
+    if "Item_2_MDA" not in spans:  # the longest gap that opens with "...Management's discussion and analysis ..."
+        for gi, (s, e) in sorted(enumerate(gaps), key=lambda x: x[1][0] - x[1][1]):
+            m = None
+            for cand in (_MDA_START.finditer(clean, s, e) if e - s >= min_len else ()):
+                line_start = clean.rfind("\n", 0, cand.start()) + 1
+                if re.match(r"[ \t#*|>]*item\s*\d", clean[line_start:cand.start()], re.I):
+                    continue   # "Item 2. Management's discussion ..." in the table of contents is not the MD&A itself
+                m = cand
+                break
+            if m:
+                start = clean.rfind("\n", 0, m.start()) + 1   # begin at the start of that line, not mid-sentence
+                spans["Item_2_MDA"] = (start, e)
+                gaps[gi] = (s, start)
+                break
+    out = {name: clean[s:e].strip() for name, (s, e) in sorted(spans.items(), key=lambda kv: kv[1][0])}
+    rest = "\n\n".join(clean[s:e].strip() for s, e in gaps if clean[s:e].strip())
+    if rest:
+        out["Other_Body"] = rest
+    return out
+
+
 def extract_items_from_10q(text: str) -> dict[str, str]:
+    clean = text.replace("\f", "\n")
     items = _split_by_anchors(text, _10Q_ANCHORS, min_len=500)
-    if len(items) < 2:
-        plain = _split_by_anchors(text, _10Q_PLAIN_ANCHORS, min_len=500)
-        log.info("10-Q without Item headings: plain-title split found %d sections", len(plain))
-        if len(plain) >= 2:
-            return plain
-        clean = text.replace("\f", "\n")  # last resort: keep the whole text (never just a tail)
-        items = {"Full_Filing_Body": clean[:600_000]}
-    return items
+    if len(items) >= 2 and not _too_little_kept(items, clean):
+        return items
+    plain = _split_by_anchors(text, _10Q_PLAIN_ANCHORS, min_len=500)
+    log.info("10-Q without usable Item headings: plain-title split found %d sections", len(plain))
+    if len(plain) >= 2 and not _too_little_kept(plain, clean):
+        return plain
+    rebuilt = _split_covering(clean, _10Q_ANCHORS + _10Q_PLAIN_ANCHORS)   # keeps ALL text; names what it can
+    if len([k for k in rebuilt if k != "Other_Body"]) >= 2 and sum(len(v) for v in rebuilt.values()) <= 1_500_000:
+        log.info("10-Q rebuilt from partial headings: %s", {k: len(v) for k, v in rebuilt.items()})
+        return rebuilt
+    return {"Full_Filing_Body": clean[:1_500_000]}   # last resort: keep the whole text (never just a tail)
 
 
 def extract_items_from_8k(text: str) -> dict[str, str]:
@@ -817,6 +891,7 @@ class LLMClient:
 
         self.client = OpenAI(api_key=api_key, base_url=base_url)
         self.model, self.max_tokens, self.temperature = model, max_tokens, temperature
+        self.base_url = str(base_url)
         self.disable_reasoning = (_env("LLM_DISABLE_REASONING", "true") or "true").lower() == "true"
 
     def _create(self, messages, tools=None, max_tokens=None, think=False, tool_choice=None):
@@ -827,7 +902,10 @@ class LLMClient:
             if tool_choice:
                 kw["tool_choice"] = tool_choice
         if self.disable_reasoning and not think:
-            kw["extra_body"] = {"reasoning": {"enabled": False}}  # reasoning models: no hidden thinking
+            if "openrouter" in self.base_url:
+                kw["extra_body"] = {"reasoning": {"enabled": False}}  # reasoning models: no hidden thinking
+            elif "groq" in self.base_url and "gpt-oss" in self.model:
+                kw["extra_body"] = {"reasoning_effort": "low"}  # Groq's way to keep gpt-oss reasoning short
         for attempt in range(3):  # OpenRouter sometimes answers HTTP 200 with an error body and no choices
             resp = self.client.chat.completions.create(**kw)
             if getattr(resp, "choices", None):
@@ -1084,12 +1162,14 @@ def retrieve_ex(query: str, ticker: str | None, form_types: list[str] | None, fi
     for rank, i in enumerate(bm_rank):
         rrf[i] = rrf.get(i, 0.0) + 1.0 / (60 + rank)
     cand = sorted(rrf, key=rrf.get, reverse=True)[:pool_n] or allowed[:pool_n]
+    if get_cross_encoder() is not None:                          # the cross-encoder is the slow step: score only the best candidates
+        cand = cand[:max(top_n, RERANK_POOL_QUAL if qualitative else RERANK_POOL)]
     info["candidates"] = len(cand)
 
     # 4. rerank with the cross-encoder (uses the question as asked, not the expanded one)
     ce = get_cross_encoder()
     if ce is not None:
-        raw = ce.predict([[query, recs[i]["content"][:2000]] for i in cand])
+        raw = ce.predict([[query, recs[i]["content"][:1200]] for i in cand], batch_size=32)
         base = {i: 1.0 / (1.0 + math.exp(-float(s))) for i, s in zip(cand, raw)}
     else:
         top = max(rrf.get(i, 0.0) for i in cand) or 1.0

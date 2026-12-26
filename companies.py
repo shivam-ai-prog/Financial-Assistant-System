@@ -1,6 +1,7 @@
 """
 companies.py - lets the assistant work with ANY company listed on SEC EDGAR, not just NVIDIA and Tesla.
 
+* Covers EVERY company on SEC EDGAR by default (COVERAGE=all); COVERAGE=list restricts it to a chosen list.
 * Downloads SEC's official company list (name <-> ticker <-> CIK) once, caches it in data/company_tickers.json
   and refreshes it weekly. Offline? The cached copy (or the built-in NVIDIA/Tesla list) is used.
 * resolve(text)  -> tickers mentioned in a question ("Apple", "Microsoft Corp", "$AMD", "JPM" ...)
@@ -12,6 +13,7 @@ import json
 import re
 import time
 import urllib.request
+from difflib import SequenceMatcher
 from functools import lru_cache
 
 import model
@@ -43,8 +45,9 @@ _ALIASES = {"google": "GOOGL", "youtube": "GOOGL", "alphabet": "GOOGL", "faceboo
             "intel": "INTC", "netflix": "NFLX", "paypal": "PYPL", "uber": "UBER", "airbnb": "ABNB"}
 
 
-# ── the companies this assistant covers (tech peers of NVIDIA and Tesla) ──────────────────
-# Edit this list freely: add a ticker + name to a group and it is covered. COVERAGE=all in .env removes the limit.
+# ── built-in names (so these resolve even offline) and the optional restricted mode ───────────
+# By default (COVERAGE=all) EVERY company on SEC EDGAR is covered. Set COVERAGE=list in .env to restrict the assistant to
+# the companies below plus whatever an admin has already loaded.
 UNIVERSE: dict[str, dict[str, str]] = {
     "AI chips & semiconductors (NVIDIA peers)": {
         "NVDA": "NVIDIA", "AMD": "Advanced Micro Devices", "INTC": "Intel", "AVGO": "Broadcom",
@@ -57,7 +60,7 @@ UNIVERSE: dict[str, dict[str, str]] = {
         "ORCL": "Oracle", "IBM": "IBM", "CRM": "Salesforce", "ADBE": "Adobe", "NFLX": "Netflix",
         "CSCO": "Cisco Systems", "PLTR": "Palantir Technologies"},
 }
-COVERAGE = (model._env("COVERAGE", "tech") or "tech").strip().lower()  # "tech" (default) or "all"
+COVERAGE = (model._env("COVERAGE", "all") or "all").strip().lower()  # "all" (default) or "list" (restricted)
 _UNIVERSE_NAMES = {t: n for g in UNIVERSE.values() for t, n in g.items()}
 
 
@@ -190,6 +193,8 @@ def short_name(ticker: str) -> str:
     """'Apple Inc.' -> 'Apple' (for chart legends)."""
     n = name(ticker)
     words = [w for w in n.replace(",", " ").split() if w.lower().strip(".") not in _SUFFIXES]
+    while words and words[-1].lower() in ("&", "and"):          # "JPMorgan Chase & Co" -> "JPMorgan Chase", not "Jpmorgan Chase &"
+        words.pop()
     return " ".join(words) or n
 
 
@@ -217,6 +222,74 @@ def choices() -> list[str]:
             seen.add(t)
             out.append(short_name(t))
     return out
+
+
+# ── lookup by NAME (used by the agents: the model names the companies, this finds them in the SEC directory) ─────
+def exact(text: str) -> str | None:
+    """The ticker when `text` is exactly one company: a ticker, a popular alias, or the legal name without Inc/Corp."""
+    s = (text or "").strip()
+    if not s:
+        return None
+    idx = _index()
+    t = _ALIASES.get(_tidy(s)) or idx["names"].get(_norm_name(s))
+    if t:
+        return t
+    up = s.upper().lstrip("$").replace(".", "-")
+    return up if re.fullmatch(r"[A-Z0-9]{1,6}(-[A-Z])?", up) and up in idx["tickers"] else None
+
+
+def search(text: str, k: int = 6) -> list[tuple[str, str, float]]:
+    """Directory entries closest to a name: [(ticker, company name, score 0-1)], best first. Retrieval only - the
+    decision which one the user means is made by the model (see resolve_names)."""
+    q = _norm_name(text) or _tidy(text)
+    if not q:
+        return []
+    idx, qt, best = _index(), set(q.split()), {}
+    for n, t in idx["names"].items():
+        nt = set(n.split())
+        if qt <= nt:
+            sc = 0.92 - 0.03 * (len(nt) - len(qt))
+        elif qt & nt or n[:4] == q[:4]:
+            sc = SequenceMatcher(None, q, n).ratio() * 0.9
+        else:
+            continue
+        if sc > best.get(t, 0):
+            best[t] = sc
+    rows = sorted(best.items(), key=lambda x: -x[1])[:k]
+    return [(t, _pretty(idx["tickers"].get(t, (0, t))[1]), round(sc, 3)) for t, sc in rows]
+
+
+def resolve_names(question: str, names, pick=None, limit: int = MAX_COMPANIES_PER_QUESTION) -> list[str]:
+    """Names the model found in a question -> tickers. An exact or clearly best directory match is taken; otherwise
+    `pick(question, name, [(ticker, company)])` (a model call) chooses one candidate or none. Never guesses: a name
+    with no good candidate is dropped."""
+    out: list[str] = []
+    for nm in names or []:
+        nm = str(nm or "").strip()
+        if not nm:
+            continue
+        t = exact(nm)
+        if not t:
+            c = search(nm, 6)
+            if not c:
+                continue
+            gap = c[0][2] - (c[1][2] if len(c) > 1 else 0)
+            if c[0][2] >= 0.9 and gap >= 0.1:
+                t = c[0][0]
+            elif pick:
+                try:
+                    t = pick(question, nm, [(x[0], x[1]) for x in c])
+                except Exception as e:
+                    model.log.warning("company pick failed for %r: %s", nm, e)
+                    t = None
+                t = str(t).upper() if t else None
+                if t not in {x[0] for x in c}:
+                    t = None
+            elif c[0][2] >= 0.85:
+                t = c[0][0]
+        if t and t not in out and covered(t):
+            out.append(t)
+    return out[:limit]
 
 
 def resolve(text: str, limit: int = MAX_COMPANIES_PER_QUESTION) -> list[str]:
@@ -255,6 +328,13 @@ def resolve(text: str, limit: int = MAX_COMPANIES_PER_QUESTION) -> list[str]:
             if n == 1 and (gram in _GENERIC or len(gram) < 4) and gram not in _ALIASES \
                     and gram not in _UNIVERSE_KEYS:
                 continue
+            # a company known only by the first word of its legal name ("Comprehensive Healthcare Systems" -> "comprehensive",
+            # "Balance Labs" -> "balance") is taken only when the word is written like a name - capitalised and not the
+            # first word of a sentence. Ordinary words ("a comprehensive analysis", "balance sheet", "Generate a report")
+            # are never companies. Names typed in lower case are still found by the planner model and checked by ticker.
+            if n == 1 and gram not in _ALIASES and gram not in idx["names"] and gram not in _UNIVERSE_KEYS \
+                    and not re.search(rf"(?<=[^\s.!?:]\s)(?:{re.escape(gram.capitalize())}|{re.escape(gram.upper())})(?![A-Za-z0-9])", text):
+                continue
             for k in range(i, i + n):
                 taken[k] = True
             add(low.find(gram), t)
@@ -271,13 +351,19 @@ def resolve(text: str, limit: int = MAX_COMPANIES_PER_QUESTION) -> list[str]:
 
 # ── coverage (which companies the assistant answers about) ───────────
 def covered(ticker: str) -> bool:
-    """True if questions about this company are allowed (always true when COVERAGE=all)."""
+    """True if questions about this company are allowed: any company in the SEC directory (COVERAGE=all, the default),
+    or - in restricted mode (COVERAGE=list) - the built-in list and whatever an admin already loaded."""
     t = (ticker or "").upper()
     if COVERAGE == "all":
-        return True
+        if exists(t):
+            return True
+        try:
+            return t in {x for x, _ in stored()}
+        except Exception:
+            return False
     if t in _UNIVERSE_NAMES or t in model.COMPANIES:
         return True
-    return t in {x for x, _ in stored()}  # anything an admin already loaded stays available
+    return t in {x for x, _ in stored()}
 
 
 def groups() -> dict[str, list[str]]:
@@ -285,8 +371,15 @@ def groups() -> dict[str, list[str]]:
 
 
 def peers_of(ticker: str, n: int = 3) -> list[str]:
-    """Same-group companies, ones already stored in the database first."""
+    """Industry peers: stored companies with the same SEC industry code (SIC) first; if none are stored, the built-in group."""
     t = (ticker or "").upper()
+    try:
+        import metrics
+        found = metrics.peers_for(t)
+        if found:
+            return found[:n]
+    except Exception:
+        pass
     for members in UNIVERSE.values():
         if t in members:
             have = {x for x, _ in stored()}
@@ -297,10 +390,14 @@ def peers_of(ticker: str, n: int = 3) -> list[str]:
 
 
 def coverage_message(query: str = "") -> str:
-    """What to tell the user when they ask about a company outside the coverage list."""
+    """What to tell the user when a company cannot be answered (unknown name, or restricted mode)."""
     outside = [name(t) for t in resolve(query) if not covered(t)]
-    lines = ["I currently cover tech companies similar to NVIDIA and Tesla:"]
+    if COVERAGE == "all":
+        if outside:
+            return f"I could not find **{', '.join(outside)}** in the SEC company list. Check the name or use its ticker symbol."
+        return "I could not tell which company you mean. Mention its name or ticker (for example *Apple*, *Walmart*, *JPM*)."
+    lines = ["I currently cover these companies:"]
     lines += [f"- **{g}:** " + ", ".join(m.values()) for g, m in UNIVERSE.items()]
     lead = (f"**{', '.join(outside)}** is not in my coverage list. " if outside else "")
     return lead + "\n\n".join(["", "\n".join(lines),
-                                  "An admin can add a company in `companies.py` (UNIVERSE) or set `COVERAGE=all` in `.env`."]).lstrip("\n")
+                                  "An admin can add a company in `companies.py` (UNIVERSE) or remove the limit by setting `COVERAGE=all` in `.env`."]).lstrip("\n")

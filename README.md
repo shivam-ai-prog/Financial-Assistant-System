@@ -16,6 +16,7 @@ The vision is a research platform that does the reading for the analyst without 
 - **Works for any company and any industry.** Banks, retailers and chip makers go through the same code. The AI decides which metrics matter for each company, so there are no sector-specific rules.
 - **Explain, not just report.** Show what changed, why it changed, and what the company said about it, in depth and with numbered citations.
 - **Stay current.** Watch for new filings and tell users what changed in them.
+- **Look forward, not only back.** Scenario-based forecasts whose assumptions are drawn from, and cited to, what the company has said.
 - **Serve professionals.** The first users are analysts and small funds who need research they can verify and reuse.
 
 ---
@@ -157,6 +158,30 @@ The answer arrives with numbered citations, charts where useful, and a downloada
 
 ---
 
+## Forecast
+
+Forecasting is a priority feature of the platform and is planned, not yet built. It follows the same rules as everything else: the numbers come from code and data, and the AI reads, explains and verifies.
+
+**What it will do**
+- Project the key lines for a company (revenue, operating income, margins, earnings per share, cash flow) for the coming quarters and years, as a range with a base, upside and downside case, not a single number.
+- Build each scenario from drivers the filings and management actually discuss: segment growth, pricing and volume, cost trends, capital spending, and guidance.
+- Show how the forecast compares with the company's own guidance and, once consensus data is available, with analyst estimates.
+- Explain every assumption in plain language with citations to the filing text it came from, and show how the result changes when an assumption changes.
+
+**How it will work**
+1. **History.** The metrics engine supplies the verified historical series from XBRL facts.
+2. **Drivers.** The filing digest supplies the reasons, guidance and segment information the company has stated. The AI reads these and proposes the assumptions for each scenario, each tied to cited sentences.
+3. **Calculation.** Code computes the projections from the historical series and the assumptions with explicit, inspectable formulas. The AI never produces a forecast figure itself.
+4. **Verification.** The shared verification layer checks that every assumption is supported by the cited text and that every number in the explanation matches the calculation.
+5. **Presentation.** Charts draw the history and the scenario range, and the written note explains the story behind each case.
+
+**What it needs**
+- The filing digest (Phase 2), so that guidance and drivers are available in structured form.
+- Licensed market data and consensus estimates, for prices, estimate comparison and valuation (Phase 5).
+- Backtesting against past filings, so the forecasting method is measured against what actually happened before it is shown to users.
+
+---
+
 ## Future features
 
 The roadmap moves from trusted research toward an always-on research platform.
@@ -180,9 +205,10 @@ The roadmap moves from trusted research toward an always-on research platform.
 - Export to Word, PDF and spreadsheet, and upload of the user's own documents.
 
 **Phase 5: Beyond filings.**
+- Forecast (see the Forecast section): scenario-based projections with cited assumptions, built on the filing digest and licensed market data.
 - Earnings-call transcripts with tone and sentiment analysis.
 - Portfolio view across holdings.
-- Valuation tools and forecasting, which need licensed market data and consensus estimates.
+- Valuation tools and analyst-estimate comparison, which need licensed market data and consensus estimates.
 - Thesis and memo builder, credit analysis and integrations with the tools analysts already use.
 
 The starting coverage is NVDA, TSLA, META and GOOGL (technology), JPM, GS and BAC (banks), and WMT and AMZN (retail). Because nothing is sector-specific, coverage extends to any SEC-listed company.
